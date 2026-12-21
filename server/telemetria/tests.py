@@ -1,4 +1,9 @@
+import hashlib
+import hmac
 import json
+import os
+from unittest.mock import patch
+from django.core.cache import cache
 from django.test import TestCase, Client as DjangoClient
 from django.urls import reverse
 from werkzeug.test import Client as WerkzeugClient
@@ -23,10 +28,18 @@ from dashboard.app import (
 from wsgi_pythonanywhere import application as wsgi_application
 
 
+TEST_API_TOKEN = "test-idline-api-token-for-unit-tests"
+
+
 class TelemetriaAPITests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = DjangoClient()
         self.dispositivo_id = "idline_esp32"
+        self.auth_headers = {"HTTP_X_IDLINE_TOKEN": TEST_API_TOKEN}
+        self._token_patcher = patch.dict(os.environ, {"IDLINE_API_TOKEN": TEST_API_TOKEN})
+        self._token_patcher.start()
+        self.addCleanup(self._token_patcher.stop)
         self.estado = EstadoRobot.objects.create(
             dispositivo_id=self.dispositivo_id,
             active_track_id=1
@@ -47,7 +60,8 @@ class TelemetriaAPITests(TestCase):
         response = self.client.post(
             reverse('datos'),
             data=json.dumps(payload),
-            content_type='application/json'
+            content_type='application/json',
+            **self.auth_headers,
         )
         self.assertEqual(response.status_code, 201)
         data = response.json()
@@ -89,13 +103,20 @@ class TelemetriaAPITests(TestCase):
         res1 = self.client.post(
             reverse('datos'),
             data=json.dumps(payload),
-            content_type='application/json'
+            content_type='application/json',
+            **self.auth_headers,
         )
         self.assertEqual(res1.status_code, 201)
         data1 = res1.json()
         self.assertIsNotNone(data1["comando"])
         self.assertEqual(data1["comando"]["id"], cmd1.id)
         self.assertEqual(data1["comando"]["cmd"], "start_pid")
+        expected_sig1 = hmac.new(
+            TEST_API_TOKEN.encode("utf-8"),
+            f"{cmd1.id}:start_pid".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(data1["comando"]["sig"], expected_sig1)
 
         # Verify cmd1 is now executed
         cmd1.refresh_from_db()
@@ -105,7 +126,8 @@ class TelemetriaAPITests(TestCase):
         res2 = self.client.post(
             reverse('datos'),
             data=json.dumps(payload),
-            content_type='application/json'
+            content_type='application/json',
+            **self.auth_headers,
         )
         data2 = res2.json()
         self.assertEqual(data2["comando"]["id"], cmd2.id)
@@ -115,7 +137,8 @@ class TelemetriaAPITests(TestCase):
         res3 = self.client.post(
             reverse('datos'),
             data=json.dumps(payload),
-            content_type='application/json'
+            content_type='application/json',
+            **self.auth_headers,
         )
         data3 = res3.json()
         self.assertIsNone(data3["comando"])
@@ -148,7 +171,8 @@ class TelemetriaAPITests(TestCase):
         res1 = self.client.post(
             reverse('comando'),
             data=json.dumps(cmd_payload),
-            content_type='application/json'
+            content_type='application/json',
+            **self.auth_headers,
         )
         self.assertEqual(res1.status_code, 201)
         self.assertEqual(res1.json()["status"], "queued")
@@ -162,7 +186,8 @@ class TelemetriaAPITests(TestCase):
         res2 = self.client.post(
             reverse('comando'),
             data=json.dumps(new_track_payload),
-            content_type='application/json'
+            content_type='application/json',
+            **self.auth_headers,
         )
         self.assertEqual(res2.status_code, 201)
         self.assertEqual(res2.json()["cmd"], "new_track")
@@ -176,7 +201,8 @@ class TelemetriaAPITests(TestCase):
         res_data = self.client.post(
             reverse('datos'),
             data=json.dumps({"dispositivo_id": self.dispositivo_id, "sensores": [0]*8}),
-            content_type='application/json'
+            content_type='application/json',
+            **self.auth_headers,
         )
         self.assertEqual(res_data.json()["track_id"], 2)
 
@@ -233,6 +259,7 @@ class TelemetriaAPITests(TestCase):
 
 class DashAndWSGIIntegrationTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.dispositivo_id = "idline_esp32"
         EstadoRobot.objects.get_or_create(
             dispositivo_id=self.dispositivo_id,
@@ -388,22 +415,26 @@ class DashAndWSGIIntegrationTests(TestCase):
         ComandoPendiente.objects.create(dispositivo_id=self.dispositivo_id, cmd="set_pid", payload={"speed": 680})
         ComandoPendiente.objects.create(dispositivo_id=self.dispositivo_id, cmd="start_pid", payload={})
 
-        res = self.client.post(
-            reverse('datos'),
-            data=json.dumps({
-                "dispositivo_id": self.dispositivo_id,
-                "sensores": [200] * 8,
-                "vbat_mv": 8000,
-                "batch_cmds": True,
-            }),
-            content_type='application/json'
-        )
+        with patch.dict(os.environ, {"IDLINE_API_TOKEN": TEST_API_TOKEN}):
+            res = self.client.post(
+                reverse('datos'),
+                data=json.dumps({
+                    "dispositivo_id": self.dispositivo_id,
+                    "sensores": [200] * 8,
+                    "vbat_mv": 8000,
+                    "batch_cmds": True,
+                }),
+                content_type='application/json',
+                HTTP_X_IDLINE_TOKEN=TEST_API_TOKEN,
+            )
         self.assertEqual(res.status_code, 201)
         body = res.json()
         self.assertEqual(len(body["comandos"]), 2)
         self.assertEqual(body["comandos"][0]["cmd"], "set_pid")
         self.assertEqual(body["comandos"][1]["cmd"], "start_pid")
         self.assertEqual(body["comando"]["cmd"], "set_pid")
+        self.assertIn("sig", body["comandos"][0])
+        self.assertIn("sig", body["comandos"][1])
         self.assertEqual(
             ComandoPendiente.objects.filter(dispositivo_id=self.dispositivo_id, ejecutado=False).count(),
             0
@@ -475,6 +506,7 @@ class DashAndWSGIIntegrationTests(TestCase):
 
 class VisionAndAlignmentTests(TestCase):
     def setUp(self):
+        cache.clear()
         self.client = DjangoClient()
         self.device_id = "idline_esp32"
         self.sample_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -785,3 +817,106 @@ class VisionAndAlignmentTests(TestCase):
         fig_map_1_check = build_track_map_figure([r1_a, r1_b], 1)
         ia_trace_1 = [t for t in fig_map_1_check.data if t.name == "Pista Real (IA)"][0]
         self.assertEqual(len(ia_trace_1.x), 5)
+
+    def test_22_pista_referencia_rate_limit_returns_429(self):
+        """Exceeding 10/min on /api/pista/referencia/ must return HTTP 429."""
+        url = reverse('pista_referencia') + f'?device_id={self.device_id}'
+        for _ in range(10):
+            res = self.client.get(url)
+            self.assertNotEqual(res.status_code, 429)
+
+        throttled = self.client.get(url)
+        self.assertEqual(throttled.status_code, 429)
+
+
+class SecurityHardeningTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.client = DjangoClient()
+        self.dispositivo_id = "idline_esp32"
+
+    def test_23_comando_requires_valid_token(self):
+        """POST/GET /api/comando/ reject missing/invalid tokens with 401 and fail closed (503) if unset."""
+        # Unset token -> 503 fail-closed
+        with patch.dict(os.environ, {"IDLINE_API_TOKEN": ""}):
+            res_unset = self.client.post(
+                reverse('comando'),
+                data=json.dumps({"cmd": "start_pid"}),
+                content_type='application/json',
+            )
+            self.assertEqual(res_unset.status_code, 503)
+
+        with patch.dict(os.environ, {"IDLINE_API_TOKEN": TEST_API_TOKEN}):
+            # Missing header -> 401
+            res_no_hdr = self.client.post(
+                reverse('comando'),
+                data=json.dumps({"cmd": "start_pid"}),
+                content_type='application/json',
+            )
+            self.assertEqual(res_no_hdr.status_code, 401)
+
+            res_get_no_hdr = self.client.get(reverse('comando'))
+            self.assertEqual(res_get_no_hdr.status_code, 401)
+
+            # Wrong token -> 401
+            res_bad = self.client.post(
+                reverse('comando'),
+                data=json.dumps({"cmd": "start_pid"}),
+                content_type='application/json',
+                HTTP_X_IDLINE_TOKEN="wrong-token",
+            )
+            self.assertEqual(res_bad.status_code, 401)
+
+            # Valid X-IDLine-Token -> 201
+            res_ok = self.client.post(
+                reverse('comando'),
+                data=json.dumps({"cmd": "start_pid"}),
+                content_type='application/json',
+                HTTP_X_IDLINE_TOKEN=TEST_API_TOKEN,
+            )
+            self.assertEqual(res_ok.status_code, 201)
+
+            # Valid Authorization: Bearer <token> -> 200 on GET
+            res_bearer = self.client.get(
+                reverse('comando'),
+                HTTP_AUTHORIZATION=f"Bearer {TEST_API_TOKEN}",
+            )
+            self.assertEqual(res_bearer.status_code, 200)
+
+    def test_24_post_datos_requires_token_get_remains_readable(self):
+        """POST /api/datos/ requires valid token; GET /api/datos/ remains readable for dashboard."""
+        with patch.dict(os.environ, {"IDLINE_API_TOKEN": TEST_API_TOKEN}):
+            res_get = self.client.get(reverse('datos'))
+            self.assertEqual(res_get.status_code, 200)
+
+            res_post_unauth = self.client.post(
+                reverse('datos'),
+                data=json.dumps({"dispositivo_id": self.dispositivo_id, "sensores": [0] * 8}),
+                content_type='application/json',
+            )
+            self.assertEqual(res_post_unauth.status_code, 401)
+
+    def test_25_settings_defaults_are_production_safe(self):
+        """Default settings disable DEBUG, restrict ALLOWED_HOSTS, and require DJANGO_SECRET_KEY when DEBUG=0."""
+        import importlib
+        import API.settings as settings_mod
+        from django.core.exceptions import ImproperlyConfigured
+
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("DJANGO_DEBUG", "DJANGO_SECRET_KEY", "DJANGO_ALLOWED_HOSTS")
+        }
+        with patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaises(ImproperlyConfigured):
+                importlib.reload(settings_mod)
+
+        safe_env = {**clean_env, "DJANGO_SECRET_KEY": "unit-test-secret-key"}
+        with patch.dict(os.environ, safe_env, clear=True):
+            importlib.reload(settings_mod)
+            self.assertFalse(settings_mod.DEBUG)
+            self.assertNotIn("*", settings_mod.ALLOWED_HOSTS)
+            self.assertIn("ssamu.pythonanywhere.com", settings_mod.ALLOWED_HOSTS)
+
+        # Restore module state with current env
+        with patch.dict(os.environ, {"DJANGO_SECRET_KEY": "unit-test-secret-key"}):
+            importlib.reload(settings_mod)

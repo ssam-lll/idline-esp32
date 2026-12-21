@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include <Preferences.h>
-#include "soc/soc.h"
-#include "soc/rtc_cntl_reg.h"
+#include <esp_system.h>
 #include "config.h"
 #include "types.h"
 #include "ipc.h"
@@ -14,20 +13,40 @@
 
 using namespace idline;
 
+// Single-writer/single-reader IPC buses between Core 0 (supervisor) and Core 1 (control).
 static Seqlock<SupervisorCommand> g_supervisor_bus;
 static Seqlock<ControlTelemetry>  g_telemetry_bus;
 
+// Shared run-sample buffer: written by Core 1 (control), read by Core 0 (Serial dump & Telemetria).
+// Access to g_sample_count, g_recorded_profile, and g_run_buffer entries MUST hold g_run_buf_mux.
 constexpr size_t kMaxSamples = 4000;
-static RunSample g_run_buffer[kMaxSamples];
-static size_t g_sample_count = 0;
-static bool g_recording = false;
-static uint8_t g_recorded_profile = 0;
+static portMUX_TYPE g_run_buf_mux = portMUX_INITIALIZER_UNLOCKED;
+static RunSample    g_run_buffer[kMaxSamples];
+static size_t       g_sample_count = 0;
+static uint8_t      g_recorded_profile = 0;
 
-static bool g_wifi_enabled = true;
+// Written once in setup() before tasks are created (safe to read concurrently afterward).
+static bool    g_wifi_enabled = true;
 static uint8_t g_boot_profile = 0;
 
 static PantallaTFT g_pantalla;
 static Telemetria  g_telemetria;
+
+static const char* reset_reason_to_str(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:   return "POWERON";
+        case ESP_RST_EXT:       return "EXT";
+        case ESP_RST_SW:        return "SW";
+        case ESP_RST_PANIC:     return "PANIC";
+        case ESP_RST_INT_WDT:   return "INT_WDT";
+        case ESP_RST_TASK_WDT:  return "TASK_WDT";
+        case ESP_RST_WDT:       return "WDT";
+        case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT";
+        case ESP_RST_SDIO:      return "SDIO";
+        default:                return "UNKNOWN";
+    }
+}
 
 void control_task_core1(void* pvParameters) {
     Multiplexor    mux;
@@ -41,6 +60,7 @@ void control_task_core1(void* pvParameters) {
 
     TickType_t last_wake = xTaskGetTickCount();
     uint32_t tick = 0;
+    bool recording = false;
 
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1));
@@ -52,12 +72,16 @@ void control_task_core1(void* pvParameters) {
 
         if (tel.current_mode == RobotMode::kRunning) {
             if (tick % 20 == 0) {
-                if (!g_recording) {
-                    g_recording = true;
+                RunSample s{};
+                bool push_live = false;
+
+                portENTER_CRITICAL(&g_run_buf_mux);
+                if (!recording) {
+                    recording = true;
                     g_sample_count = 0;
                     g_recorded_profile = cmd.profile_idx;
                 }
-                RunSample s{
+                s = RunSample{
                     static_cast<uint16_t>(g_sample_count * 20),
                     tel.position,
                     tel.m1_pwm,
@@ -67,12 +91,15 @@ void control_task_core1(void* pvParameters) {
                 if (g_sample_count < kMaxSamples) {
                     g_run_buffer[g_sample_count++] = s;
                 }
-                g_telemetria.pushSample(s);
+                push_live = true;
+                portEXIT_CRITICAL(&g_run_buf_mux);
+
+                if (push_live) {
+                    g_telemetria.pushSample(s);
+                }
             }
         } else {
-            if (g_recording) {
-                g_recording = false;
-            }
+            recording = false;
         }
 
         g_telemetry_bus.publish(tel.with_loop_time(micros() - t0_us));
@@ -108,24 +135,39 @@ void supervisor_task_core0(void* pvParameters) {
             String line = Serial.readStringUntil('\n');
             line.trim();
             if (line == "dump" || line == "runs") {
-                uint8_t pidx = g_recorded_profile % kNumProfiles;
+                portENTER_CRITICAL(&g_run_buf_mux);
+                const uint8_t pidx = g_recorded_profile % kNumProfiles;
+                const size_t total = g_sample_count;
+                portEXIT_CRITICAL(&g_run_buf_mux);
+
                 Serial.printf("#run,1,profile,%s,speed,%d,kp,%.2f,kd,%.2f,samples,%u\n",
                               kProfiles[pidx].name,
                               kProfiles[pidx].speed,
                               kProfiles[pidx].kp,
                               kProfiles[pidx].kd,
-                              (unsigned)g_sample_count);
+                              (unsigned)total);
                 Serial.println("t_ms,pos,m1,m2,status");
-                for (size_t i = 0; i < g_sample_count; ++i) {
+                for (size_t i = 0; i < total; ++i) {
+                    RunSample s{};
+                    bool valid = false;
+                    portENTER_CRITICAL(&g_run_buf_mux);
+                    if (i < g_sample_count) {
+                        s = g_run_buffer[i];
+                        valid = true;
+                    }
+                    portEXIT_CRITICAL(&g_run_buf_mux);
+                    if (!valid) {
+                        break;
+                    }
                     Serial.printf("%u,%d,%d,%d,%u\n",
-                                  g_run_buffer[i].t_ms,
-                                  g_run_buffer[i].pos,
-                                  g_run_buffer[i].m1,
-                                  g_run_buffer[i].m2,
-                                  g_run_buffer[i].status);
+                                  s.t_ms, s.pos, s.m1, s.m2, s.status);
                 }
                 Serial.println("#end");
             } else if (line == "status") {
+                portENTER_CRITICAL(&g_run_buf_mux);
+                const size_t total = g_sample_count;
+                portEXIT_CRITICAL(&g_run_buf_mux);
+
                 Serial.printf("MODO:%d VBAT:%u SPEED:%d KP:%.2f KD:%.2f WIFI:%d HTTP:%d SAMPLES:%u TRACK:%u\n",
                               (int)sup_state.command.target_mode,
                               (unsigned)g_telemetry_bus.read().vbat_mv,
@@ -134,7 +176,7 @@ void supervisor_task_core0(void* pvParameters) {
                               sup_state.command.pid_kd,
                               sup_state.wifi_connected ? 1 : 0,
                               sup_state.http_connected ? 1 : 0,
-                              (unsigned)g_sample_count,
+                              (unsigned)total,
                               sup_state.track_id);
             }
         }
@@ -150,7 +192,12 @@ void supervisor_task_core0(void* pvParameters) {
 void setup() {
     Serial.begin(115200);
     Serial.setTimeout(5);
-    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+
+    // Hardware brownout detector stays ENABLED to protect flash/NVS and expose real power sag.
+    const esp_reset_reason_t reset_reason = esp_reset_reason();
+    if (reset_reason == ESP_RST_BROWNOUT) {
+        Serial.println("[BOOT][WARN] Reinicio por BROWNOUT detectado! Verifique bateria 2S, Mini-360 (~5.35V), AMS1117-3.3 y capacitor C3 (470uF).");
+    }
 
     g_wifi_enabled = true;
 
@@ -162,12 +209,17 @@ void setup() {
         g_boot_profile = 0;
     }
 
-    Serial.printf("[BOOT] IDLine ESP32 | WiFi=%s | Perfil=%s\n",
+    Serial.printf("[BOOT] IDLine ESP32 | Reset=%s | WiFi=%s | Perfil=%s\n",
+                  reset_reason_to_str(reset_reason),
                   g_wifi_enabled ? "ON" : "OFF",
                   kProfiles[g_boot_profile].name);
 
-    xTaskCreatePinnedToCore(control_task_core1, "ControlCore1", 8192, nullptr, 5, nullptr, 1);
-    xTaskCreatePinnedToCore(supervisor_task_core0, "SupervCore0", 8192, nullptr, 2, nullptr, 0);
+    const BaseType_t c1_ok = xTaskCreatePinnedToCore(control_task_core1, "ControlCore1", 8192, nullptr, 5, nullptr, 1);
+    const BaseType_t c0_ok = xTaskCreatePinnedToCore(supervisor_task_core0, "SupervCore0", 8192, nullptr, 2, nullptr, 0);
+    if (c1_ok != pdPASS || c0_ok != pdPASS) {
+        Serial.printf("[BOOT][ERR] Fallo creacion de tareas FreeRTOS (core1=%ld, core0=%ld)\n",
+                      (long)c1_ok, (long)c0_ok);
+    }
 }
 
 void loop() {

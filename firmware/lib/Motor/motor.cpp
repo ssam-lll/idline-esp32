@@ -6,7 +6,18 @@ Motor::Motor(uint8_t stby, uint8_t ain1, uint8_t ain2, uint8_t pwma,
              uint8_t bin1, uint8_t bin2, uint8_t pwmb)
     : _pinSTBY(stby), _pinAIN1(ain1), _pinAIN2(ain2), _pinPWMA(pwma),
       _pinBIN1(bin1), _pinBIN2(bin2), _pinPWMB(pwmb),
-      _velM1(0), _velM2(0) {}
+      _velM1(0), _velM2(0), _current_pwm_m1(0), _current_pwm_m2(0) {}
+
+int16_t Motor::applySlewLimit(int16_t current, int16_t target) {
+    const int16_t delta = target - current;
+    if (delta > kMaxPwmSlewPerStep) {
+        return current + kMaxPwmSlewPerStep;
+    }
+    if (delta < -kMaxPwmSlewPerStep) {
+        return current - kMaxPwmSlewPerStep;
+    }
+    return target;
+}
 
 void Motor::begin() {
     pinMode(_pinSTBY, OUTPUT);
@@ -64,43 +75,53 @@ void Motor::aplicar(const DriveCommand& cmd) {
     } else if (cmd.type == DriveCommand::Type::kShortBrake) {
         frenar();
     } else {
-        int16_t left = constrain(cmd.left_pwm, -static_cast<int16_t>(hw::kPwmMaxDuty), static_cast<int16_t>(hw::kPwmMaxDuty));
-        int16_t right = constrain(cmd.right_pwm, -static_cast<int16_t>(hw::kPwmMaxDuty), static_cast<int16_t>(hw::kPwmMaxDuty));
+        int16_t max_duty = static_cast<int16_t>(hw::kPwmMaxDuty);
+        int16_t target_left  = constrain(cmd.left_pwm,  static_cast<int16_t>(-max_duty), max_duty);
+        int16_t target_right = constrain(cmd.right_pwm, static_cast<int16_t>(-max_duty), max_duty);
 
-        _velM1 = (left * 255) / static_cast<int>(hw::kPwmMaxDuty);
-        _velM2 = (right * 255) / static_cast<int>(hw::kPwmMaxDuty);
+        _current_pwm_m1 = applySlewLimit(_current_pwm_m1, target_left);
+        _current_pwm_m2 = applySlewLimit(_current_pwm_m2, target_right);
 
-        escribirHardware(left, right);
+        _velM1 = (_current_pwm_m1 * 255) / static_cast<int>(hw::kPwmMaxDuty);
+        _velM2 = (_current_pwm_m2 * 255) / static_cast<int>(hw::kPwmMaxDuty);
+
+        escribirHardware(_current_pwm_m1, _current_pwm_m2);
     }
 }
 
 void Motor::setMotorIzquierdo(int velocidad_255) {
     int v = constrain(velocidad_255, -255, 255);
-    _velM1 = v;
-    int16_t pwm = static_cast<int16_t>((v * static_cast<int>(hw::kPwmMaxDuty)) / 255);
-    int16_t pwm_right = static_cast<int16_t>((_velM2 * static_cast<int>(hw::kPwmMaxDuty)) / 255);
-    escribirHardware(pwm, pwm_right);
+    int16_t target_pwm = static_cast<int16_t>((v * static_cast<int>(hw::kPwmMaxDuty)) / 255);
+    _current_pwm_m1 = applySlewLimit(_current_pwm_m1, target_pwm);
+    _velM1 = (_current_pwm_m1 * 255) / static_cast<int>(hw::kPwmMaxDuty);
+    escribirHardware(_current_pwm_m1, _current_pwm_m2);
 }
 
 void Motor::setMotorDerecho(int velocidad_255) {
     int v = constrain(velocidad_255, -255, 255);
-    _velM2 = v;
-    int16_t pwm_left = static_cast<int16_t>((_velM1 * static_cast<int>(hw::kPwmMaxDuty)) / 255);
-    int16_t pwm = static_cast<int16_t>((v * static_cast<int>(hw::kPwmMaxDuty)) / 255);
-    escribirHardware(pwm_left, pwm);
+    int16_t target_pwm = static_cast<int16_t>((v * static_cast<int>(hw::kPwmMaxDuty)) / 255);
+    _current_pwm_m2 = applySlewLimit(_current_pwm_m2, target_pwm);
+    _velM2 = (_current_pwm_m2 * 255) / static_cast<int>(hw::kPwmMaxDuty);
+    escribirHardware(_current_pwm_m1, _current_pwm_m2);
 }
 
 void Motor::setMotores(int velM1_255, int velM2_255) {
-    _velM1 = constrain(velM1_255, -255, 255);
-    _velM2 = constrain(velM2_255, -255, 255);
-    int16_t p1 = static_cast<int16_t>((_velM1 * static_cast<int>(hw::kPwmMaxDuty)) / 255);
-    int16_t p2 = static_cast<int16_t>((_velM2 * static_cast<int>(hw::kPwmMaxDuty)) / 255);
-    escribirHardware(p1, p2);
+    int v1 = constrain(velM1_255, -255, 255);
+    int v2 = constrain(velM2_255, -255, 255);
+    int16_t p1 = static_cast<int16_t>((v1 * static_cast<int>(hw::kPwmMaxDuty)) / 255);
+    int16_t p2 = static_cast<int16_t>((v2 * static_cast<int>(hw::kPwmMaxDuty)) / 255);
+    _current_pwm_m1 = applySlewLimit(_current_pwm_m1, p1);
+    _current_pwm_m2 = applySlewLimit(_current_pwm_m2, p2);
+    _velM1 = (_current_pwm_m1 * 255) / static_cast<int>(hw::kPwmMaxDuty);
+    _velM2 = (_current_pwm_m2 * 255) / static_cast<int>(hw::kPwmMaxDuty);
+    escribirHardware(_current_pwm_m1, _current_pwm_m2);
 }
 
 void Motor::frenar() {
     _velM1 = 0;
     _velM2 = 0;
+    _current_pwm_m1 = 0;
+    _current_pwm_m2 = 0;
     digitalWrite(_pinSTBY, HIGH);
     digitalWrite(_pinAIN1, HIGH);
     digitalWrite(_pinAIN2, HIGH);
@@ -113,6 +134,8 @@ void Motor::frenar() {
 void Motor::desactivar() {
     _velM1 = 0;
     _velM2 = 0;
+    _current_pwm_m1 = 0;
+    _current_pwm_m2 = 0;
     digitalWrite(_pinSTBY, LOW);
     digitalWrite(_pinAIN1, LOW);
     digitalWrite(_pinAIN2, LOW);

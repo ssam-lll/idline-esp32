@@ -1631,5 +1631,6 @@ def update_telemetry(n_intervals, selected_track_id):
 
 
 if __name__ == '__main__':
+    debug_enabled = os.environ.get('DJANGO_DEBUG', '0').strip().lower() in ('1', 'true', 'yes', 'on')
     print("Iniciando Dashboard localmente en http://127.0.0.1:8050/dashboard/ ...")
-    app.run(debug=True, port=8050)
+    app.run(debug=debug_enabled, port=8050)

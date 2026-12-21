@@ -33,11 +33,19 @@ private:
     const char* _pass;
     const char* _apiUrl;
     const char* _deviceId;
+    const char* _apiToken;
+    const char* _otaPassword;
+    const char* _rootCaPem;
 
     bool             _wifi_enabled;
     volatile bool    _http_connected;
     volatile bool    _ota_active;
     bool             _wifi_ip_logged;
+    bool             _ntp_started;
+    bool             _ntp_synced;
+    bool             _ota_warned;
+    bool             _tls_ca_warned;
+    bool             _token_warned;
     uint32_t         _track_id;
 
     ControlTelemetry _latest_tel;
@@ -51,12 +59,13 @@ private:
     bool             _http_initialized;
 
     RunSample        _live_queue[kLiveQueueCap];
-    volatile size_t  _live_head;
-    volatile size_t  _live_tail;
+    size_t           _live_head;
+    size_t           _live_tail;
+    portMUX_TYPE     _live_mux;
 
     const RunSample* _run_buffer;
     const size_t*    _sample_count_ptr;
-    volatile bool    _uploading_memory;
+    bool             _uploading_memory;
     size_t           _upload_offset;
 
     TaskHandle_t     _http_task_handle;
@@ -68,6 +77,11 @@ private:
     uint8_t  _btn_start_last_raw;
     uint32_t _btn_start_press_start_ms;
     uint32_t _btn_start_last_debounce_ms;
+
+    bool isConfiguredSecret(const char* val) const;
+    static bool constantTimeEquals(const char* a, const char* b, size_t len);
+    bool verifyCommandSignature(int64_t cmd_id, const char* cmd, const char* sig_hex) const;
+    void ensureNtpSync();
 
     void procesarBotones(uint32_t now_ms, SupervisorState* state);
     void executeHttpPost();
@@ -84,7 +98,10 @@ public:
     Telemetria(const char* ssid = hw::kWifiSsid,
                const char* pass = hw::kWifiPass,
                const char* apiUrl = hw::kApiUrl,
-               const char* deviceId = hw::kDeviceId);
+               const char* deviceId = hw::kDeviceId,
+               const char* apiToken = hw::kApiToken,
+               const char* otaPassword = hw::kOtaPassword,
+               const char* rootCaPem = hw::kRootCaPem);
 
     void setRunBuffer(const RunSample* buffer, const size_t* count_ptr);
     void pushSample(const RunSample& sample);

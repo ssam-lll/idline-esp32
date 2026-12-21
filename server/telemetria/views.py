@@ -9,6 +9,13 @@ from .serializers import (
     ComandoPendienteSerializer,
     ComandoCreateInputSerializer
 )
+from .auth import (
+    IDLineTokenAuthentication,
+    IDLineWriteTokenAuthentication,
+    IsIDLineTokenAuthenticated,
+    IsIDLineTokenAuthenticatedOrReadOnly,
+    sign_command,
+)
 from .odometry import reconstruct_trajectory
 from .vision_ai import (
     extract_track_polyline,
@@ -19,9 +26,14 @@ from .vision_ai import (
 class LecturaSensorListCreateAPIView(APIView):
     """
     GET /api/datos/ -> returns last 50 readings (or filtered by ?track_id=...)
-    POST /api/datos/ -> saves telemetry from ESP32, checks oldest unexecuted command,
-                       marks it executed and returns it in 201 response.
+    POST /api/datos/ -> requires X-IDLine-Token (or Authorization: Bearer).
+                       Saves telemetry from ESP32, checks oldest unexecuted command,
+                       marks it executed and returns it with HMAC-SHA256 sig in 201 response.
     """
+    throttle_scope = 'datos'
+    authentication_classes = [IDLineWriteTokenAuthentication]
+    permission_classes = [IsIDLineTokenAuthenticatedOrReadOnly]
+
     def get(self, request):
         dispositivo_id = request.query_params.get('dispositivo_id', 'idline_esp32')
         track_id = request.query_params.get('track_id')
@@ -77,7 +89,12 @@ class LecturaSensorListCreateAPIView(APIView):
                         id__in=[c.id for c in comandos]
                     ).update(ejecutado=True)
                 comandos_data = [
-                    {'id': c.id, 'cmd': c.cmd, 'payload': c.payload}
+                    {
+                        'id': c.id,
+                        'cmd': c.cmd,
+                        'payload': c.payload,
+                        'sig': sign_command(c.id, c.cmd),
+                    }
                     for c in comandos
                 ]
                 comando_data = comandos_data[0] if comandos_data else None
@@ -99,7 +116,8 @@ class LecturaSensorListCreateAPIView(APIView):
                 comando_data = {
                     'id': comando.id,
                     'cmd': comando.cmd,
-                    'payload': comando.payload
+                    'payload': comando.payload,
+                    'sig': sign_command(comando.id, comando.cmd),
                 }
 
             return Response({
@@ -115,11 +133,17 @@ class LecturaSensorListCreateAPIView(APIView):
 
 class ComandoCreateAPIView(APIView):
     """
-    POST /api/comando/ -> queues a ComandoPendiente.
+    POST /api/comando/ -> requires X-IDLine-Token (or Authorization: Bearer).
+                          Queues a ComandoPendiente.
                           If cmd == 'new_track', increments active_track_id in EstadoRobot
                           and queues new_track for the ESP32.
-    GET /api/comando/ -> lists recent pending or executed commands.
+    GET /api/comando/ -> requires X-IDLine-Token (or Authorization: Bearer).
+                         Lists recent pending or executed commands.
     """
+    throttle_scope = 'comando'
+    authentication_classes = [IDLineTokenAuthentication]
+    permission_classes = [IsIDLineTokenAuthenticated]
+
     def get(self, request):
         dispositivo_id = request.query_params.get('dispositivo_id', 'idline_esp32')
         ejecutado = request.query_params.get('ejecutado')
@@ -177,6 +201,8 @@ class PistaOdometriaAPIView(APIView):
     points computed from high-freq muestras or telemetry sensor readings
     using differential-drive odometry with vbat_mv voltage compensation.
     """
+    throttle_scope = 'pista'
+
     def get(self, request):
         dispositivo_id = request.query_params.get('dispositivo_id', 'idline_esp32')
         track_id_param = request.query_params.get('track_id')
@@ -213,6 +239,8 @@ class EstadoRobotAPIView(APIView):
     """
     GET /api/estado/?dispositivo_id=... -> returns active track and robot status.
     """
+    throttle_scope = 'estado'
+
     def get(self, request):
         dispositivo_id = request.query_params.get('dispositivo_id', 'idline_esp32')
         estado, _ = EstadoRobot.objects.get_or_create(
@@ -239,6 +267,8 @@ class PistaReferenciaAPIView(APIView):
         Gemini Vision AI, saves/updates PistaReferencia per (device_id, track_id), and
         returns normalized polyline.
     """
+    throttle_scope = 'pista_referencia'
+
     @staticmethod
     def _resolve_track_id(raw_track_id, device_id: str) -> int:
         if raw_track_id is not None and str(raw_track_id).strip() != '':

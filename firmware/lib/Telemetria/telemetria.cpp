@@ -2,22 +2,107 @@
 #include <ArduinoJson.h>
 #include <ArduinoOTA.h>
 #include <Preferences.h>
+#include <mbedtls/md.h>
+#include <time.h>
 
 namespace idline {
 
 static bool s_ota_iniciado = false;
+static constexpr time_t kMinValidEpoch = 1700000000; // Nov 2023 (sanity floor for TLS cert validation)
 
-Telemetria::Telemetria(const char* ssid, const char* pass, const char* apiUrl, const char* deviceId)
+Telemetria::Telemetria(const char* ssid, const char* pass, const char* apiUrl, const char* deviceId,
+                       const char* apiToken, const char* otaPassword, const char* rootCaPem)
     : _ssid(ssid), _pass(pass), _apiUrl(apiUrl), _deviceId(deviceId),
-      _wifi_enabled(false), _http_connected(false), _ota_active(false), _wifi_ip_logged(false), _track_id(1),
+      _apiToken(apiToken), _otaPassword(otaPassword), _rootCaPem(rootCaPem),
+      _wifi_enabled(false), _http_connected(false), _ota_active(false), _wifi_ip_logged(false),
+      _ntp_started(false), _ntp_synced(false), _ota_warned(false),
+      _tls_ca_warned(false), _token_warned(false), _track_id(1),
       _latest_tel{}, _cmd_queue{}, _cmd_head(0), _cmd_tail(0), _mux(portMUX_INITIALIZER_UNLOCKED),
       _tls_client(), _http(), _http_initialized(false),
-      _live_head(0), _live_tail(0),
+      _live_queue{}, _live_head(0), _live_tail(0), _live_mux(portMUX_INITIALIZER_UNLOCKED),
       _run_buffer(nullptr), _sample_count_ptr(nullptr),
       _uploading_memory(false), _upload_offset(0),
       _http_task_handle(nullptr),
       _btn_calib_last_raw(HIGH), _btn_calib_press_start_ms(0), _btn_calib_last_debounce_ms(0),
       _btn_start_last_raw(HIGH), _btn_start_press_start_ms(0), _btn_start_last_debounce_ms(0) {}
+
+bool Telemetria::isConfiguredSecret(const char* val) const {
+    if (val == nullptr || val[0] == '\0') {
+        return false;
+    }
+    return strstr(val, "REPLACE_WITH_") == nullptr;
+}
+
+bool Telemetria::constantTimeEquals(const char* a, const char* b, size_t len) {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    uint8_t diff = 0;
+    for (size_t i = 0; i < len; ++i) {
+        diff |= static_cast<uint8_t>(a[i]) ^ static_cast<uint8_t>(b[i]);
+    }
+    return diff == 0;
+}
+
+bool Telemetria::verifyCommandSignature(int64_t cmd_id, const char* cmd, const char* sig_hex) const {
+    if (!isConfiguredSecret(_apiToken)) {
+        return false;
+    }
+    if (cmd_id <= 0 || cmd == nullptr || cmd[0] == '\0' || sig_hex == nullptr) {
+        return false;
+    }
+    if (strlen(sig_hex) != 64) {
+        return false;
+    }
+
+    char message[96];
+    int msg_len = snprintf(message, sizeof(message), "%lld:%s",
+                           static_cast<long long>(cmd_id), cmd);
+    if (msg_len <= 0 || static_cast<size_t>(msg_len) >= sizeof(message)) {
+        return false;
+    }
+
+    const mbedtls_md_info_t* md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (md_info == nullptr) {
+        return false;
+    }
+
+    uint8_t hmac_out[32];
+    int rc = mbedtls_md_hmac(
+        md_info,
+        reinterpret_cast<const uint8_t*>(_apiToken), strlen(_apiToken),
+        reinterpret_cast<const uint8_t*>(message), static_cast<size_t>(msg_len),
+        hmac_out
+    );
+    if (rc != 0) {
+        return false;
+    }
+
+    static constexpr char kHex[] = "0REDACTED_WIFI_PASS9abcdef";
+    char expected_hex[65];
+    for (size_t i = 0; i < 32; ++i) {
+        expected_hex[i * 2]     = kHex[(hmac_out[i] >> 4) & 0x0F];
+        expected_hex[i * 2 + 1] = kHex[hmac_out[i] & 0x0F];
+    }
+    expected_hex[64] = '\0';
+
+    return constantTimeEquals(expected_hex, sig_hex, 64);
+}
+
+void Telemetria::ensureNtpSync() {
+    if (!_ntp_started) {
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+        _ntp_started = true;
+        Serial.println("[NTP] Sincronizando hora para validacion TLS...");
+    }
+    if (!_ntp_synced) {
+        time_t now = time(nullptr);
+        if (now >= kMinValidEpoch) {
+            _ntp_synced = true;
+            Serial.printf("[NTP] Hora sincronizada (epoch=%ld)\n", static_cast<long>(now));
+        }
+    }
+}
 
 void Telemetria::pushRemoteCmd(const RemoteCmdMailbox& mb) {
     portENTER_CRITICAL(&_mux);
@@ -31,34 +116,44 @@ void Telemetria::pushRemoteCmd(const RemoteCmdMailbox& mb) {
 }
 
 bool Telemetria::popRemoteCmd(RemoteCmdMailbox& mb) {
+    portENTER_CRITICAL(&_mux);
     if (_cmd_tail == _cmd_head) {
+        portEXIT_CRITICAL(&_mux);
         return false;
     }
     mb = _cmd_queue[_cmd_tail];
     _cmd_tail = (_cmd_tail + 1) % kCmdQueueCap;
+    portEXIT_CRITICAL(&_mux);
     return true;
 }
 
 void Telemetria::setRunBuffer(const RunSample* buffer, const size_t* count_ptr) {
+    portENTER_CRITICAL(&_mux);
     _run_buffer = buffer;
     _sample_count_ptr = count_ptr;
+    portEXIT_CRITICAL(&_mux);
 }
 
 void Telemetria::pushSample(const RunSample& sample) {
+    portENTER_CRITICAL(&_live_mux);
     size_t next = (_live_head + 1) % kLiveQueueCap;
     if (next == _live_tail) {
         _live_tail = (_live_tail + 1) % kLiveQueueCap;
     }
     _live_queue[_live_head] = sample;
     _live_head = next;
+    portEXIT_CRITICAL(&_live_mux);
 }
 
 bool Telemetria::popSample(RunSample& sample) {
+    portENTER_CRITICAL(&_live_mux);
     if (_live_tail == _live_head) {
+        portEXIT_CRITICAL(&_live_mux);
         return false;
     }
     sample = _live_queue[_live_tail];
     _live_tail = (_live_tail + 1) % kLiveQueueCap;
+    portEXIT_CRITICAL(&_live_mux);
     return true;
 }
 
@@ -78,33 +173,43 @@ void Telemetria::httpTaskLoop() {
                 Serial.printf("[WIFI] Conectado IP=%s host=idline-esp32.local\n",
                               WiFi.localIP().toString().c_str());
             }
-            if (!s_ota_iniciado) {
-                ArduinoOTA.setHostname("idline-esp32");
-                ArduinoOTA.onStart([this]() {
-                    // Disable motor driver immediately; OTA blocks loop/Core 1 during flash writes.
-                    digitalWrite(hw::kPinStby, LOW);
-                    _ota_active = true;
-                    RemoteCmdMailbox stop_mb{};
-                    stop_mb.has_cmd = true;
-                    strncpy(stop_mb.cmd, "stop", sizeof(stop_mb.cmd) - 1);
-                    stop_mb.cmd[sizeof(stop_mb.cmd) - 1] = '\0';
-                    pushRemoteCmd(stop_mb);
-                    Serial.println("[OTA] Inicio");
-                });
-                ArduinoOTA.onEnd([this]() {
-                    _ota_active = false;
-                    Serial.println("[OTA] Fin, reiniciando...");
-                });
-                ArduinoOTA.onError([this](ota_error_t err) {
-                    _ota_active = false;
-                    Serial.printf("[OTA] Error (%u)\n", (unsigned)err);
-                });
-                ArduinoOTA.begin();
-                s_ota_iniciado = true;
-            }
-            ArduinoOTA.handle();
+            ensureNtpSync();
 
-            if (!_ota_active && (now - last_http_ms >= hw::kHttpIntervalMs)) {
+            if (!s_ota_iniciado) {
+                if (isConfiguredSecret(_otaPassword)) {
+                    ArduinoOTA.setHostname("idline-esp32");
+                    ArduinoOTA.setPassword(_otaPassword);
+                    ArduinoOTA.onStart([this]() {
+                        // Disable motor driver immediately; OTA blocks loop/Core 1 during flash writes.
+                        digitalWrite(hw::kPinStby, LOW);
+                        _ota_active = true;
+                        RemoteCmdMailbox stop_mb{};
+                        stop_mb.has_cmd = true;
+                        strncpy(stop_mb.cmd, "stop", sizeof(stop_mb.cmd) - 1);
+                        stop_mb.cmd[sizeof(stop_mb.cmd) - 1] = '\0';
+                        pushRemoteCmd(stop_mb);
+                        Serial.println("[OTA] Inicio");
+                    });
+                    ArduinoOTA.onEnd([this]() {
+                        _ota_active = false;
+                        Serial.println("[OTA] Fin, reiniciando...");
+                    });
+                    ArduinoOTA.onError([this](ota_error_t err) {
+                        _ota_active = false;
+                        Serial.printf("[OTA] Error (%u)\n", (unsigned)err);
+                    });
+                    ArduinoOTA.begin();
+                    s_ota_iniciado = true;
+                } else if (!_ota_warned) {
+                    _ota_warned = true;
+                    Serial.println("[OTA] Deshabilitado: kOtaPassword no configurada en secrets.h");
+                }
+            }
+            if (s_ota_iniciado) {
+                ArduinoOTA.handle();
+            }
+
+            if (!_ota_active && _ntp_synced && (now - last_http_ms >= hw::kHttpIntervalMs)) {
                 last_http_ms = now;
                 executeHttpPost();
             }
@@ -121,18 +226,46 @@ void Telemetria::httpTaskLoop() {
 }
 
 void Telemetria::executeHttpPost() {
+    if (!isConfiguredSecret(_apiToken)) {
+        if (!_token_warned) {
+            _token_warned = true;
+            Serial.println("[AUTH] Error: kApiToken no configurado en secrets.h");
+        }
+        _http_connected = false;
+        return;
+    }
+
+    if (!isConfiguredSecret(_rootCaPem)) {
+        if (!_tls_ca_warned) {
+            _tls_ca_warned = true;
+            Serial.println("[TLS] Error: kRootCaPem no configurado en secrets.h (setInsecure deshabilitado)");
+        }
+        _http_connected = false;
+        return;
+    }
+
     ControlTelemetry tel;
+    bool uploading = false;
+    size_t upload_off = 0;
+    const RunSample* run_buf = nullptr;
+    const size_t* sample_cnt_ptr = nullptr;
+    uint32_t tid = 1;
+
     portENTER_CRITICAL(&_mux);
     tel = _latest_tel;
-    uint32_t tid = _track_id;
+    tid = _track_id;
+    uploading = _uploading_memory;
+    upload_off = _upload_offset;
+    run_buf = _run_buffer;
+    sample_cnt_ptr = _sample_count_ptr;
     portEXIT_CRITICAL(&_mux);
 
     JsonDocument doc;
     doc["dispositivo_id"] = _deviceId;
 
     JsonArray arrSens = doc["sensores"].to<JsonArray>();
-    for (uint8_t i = 4; i <= 11; ++i) {
-        arrSens.add(tel.raw_values[i]);
+    for (uint8_t i = 0; i < 8; ++i) {
+        arrSens.add(tel.raw_values[hw::kCenter8Channels[i]]);
     }
 
     doc["m1"] = tel.m1_pwm;
@@ -163,11 +296,11 @@ void Telemetria::executeHttpPost() {
 
     JsonArray arrMuestras = doc["muestras"].to<JsonArray>();
 
-    if (_uploading_memory && _run_buffer != nullptr && _sample_count_ptr != nullptr) {
-        size_t total = *_sample_count_ptr;
+    if (uploading && run_buf != nullptr && sample_cnt_ptr != nullptr) {
+        size_t total = *sample_cnt_ptr;
         size_t count = 0;
-        while (_upload_offset < total && count < 40) {
-            const RunSample& s = _run_buffer[_upload_offset++];
+        while (upload_off < total && count < 40) {
+            const RunSample& s = run_buf[upload_off++];
             JsonObject m = arrMuestras.add<JsonObject>();
             m["t_ms"] = s.t_ms;
             m["pos"] = s.pos;
@@ -176,10 +309,14 @@ void Telemetria::executeHttpPost() {
             m["status"] = s.status;
             ++count;
         }
-        if (_upload_offset >= total) {
+        portENTER_CRITICAL(&_mux);
+        if (upload_off >= total) {
             _uploading_memory = false;
             _upload_offset = 0;
+        } else {
+            _upload_offset = upload_off;
         }
+        portEXIT_CRITICAL(&_mux);
     } else {
         RunSample s;
         size_t count = 0;
@@ -204,7 +341,7 @@ void Telemetria::executeHttpPost() {
     }
 
     if (!_http_initialized) {
-        _tls_client.setInsecure();
+        _tls_client.setCACert(_rootCaPem);
         _tls_client.setTimeout(4);
         _http.setReuse(true);
         _http.setConnectTimeout(hw::kHttpConnectTimeoutMs);
@@ -214,6 +351,7 @@ void Telemetria::executeHttpPost() {
 
     if (_http_initialized) {
         _http.addHeader("Content-Type", "application/json");
+        _http.addHeader("X-IDLine-Token", _apiToken);
         int code = _http.POST(payload);
         if (code >= 200 && code < 300) {
             _http_connected = true;
@@ -222,7 +360,11 @@ void Telemetria::executeHttpPost() {
                 parseServerResponse(resp);
             }
         } else {
-            Serial.printf("[HTTP] POST err=%d\n", code);
+            if (code == 401 || code == 403) {
+                Serial.printf("[HTTP] POST err=%d (auth rechazada; verificar kApiToken)\n", code);
+            } else {
+                Serial.printf("[HTTP] POST err=%d\n", code);
+            }
             _http_connected = false;
             _http.end();
             _tls_client.stop();
@@ -238,16 +380,23 @@ void Telemetria::enqueueCommandObject(JsonVariant cmdVar) {
         return;
     }
 
-    const char* cmd = "";
-    JsonObject cmdObj;
-    if (cmdVar.is<JsonObject>()) {
-        cmdObj = cmdVar.as<JsonObject>();
-        cmd = cmdObj["cmd"] | cmdObj["action"] | cmdObj["tipo"] | "";
-    } else if (cmdVar.is<const char*>()) {
-        cmd = cmdVar.as<const char*>();
+    if (!cmdVar.is<JsonObject>()) {
+        Serial.println("[AUTH] Comando rechazado: formato invalido (se requiere objeto firmado)");
+        return;
     }
 
+    JsonObject cmdObj = cmdVar.as<JsonObject>();
+    int64_t cmd_id = cmdObj["id"] | static_cast<int64_t>(0);
+    const char* cmd = cmdObj["cmd"] | "";
+    const char* sig = cmdObj["sig"] | "";
+
     if (!cmd || strlen(cmd) == 0) {
+        return;
+    }
+
+    if (!verifyCommandSignature(cmd_id, cmd, sig)) {
+        Serial.printf("[AUTH] Comando rechazado id=%lld cmd=%s (firma invalida o ausente)\n",
+                      static_cast<long long>(cmd_id), cmd);
         return;
     }
 
@@ -295,10 +444,9 @@ void Telemetria::parseServerResponse(const String& response) {
     }
 
     JsonVariant cmdVar = doc["comando"];
-    if (cmdVar.isNull() && doc["cmd"].is<const char*>()) {
-        cmdVar = doc.as<JsonVariant>();
+    if (!cmdVar.isNull()) {
+        enqueueCommandObject(cmdVar);
     }
-    enqueueCommandObject(cmdVar);
 }
 
 void Telemetria::begin(bool enable_wifi) {
@@ -394,10 +542,10 @@ void Telemetria::tick(uint32_t now_ms, const ControlTelemetry& tel, SupervisorSt
 
         RemoteCmdMailbox pending_cmds[kCmdQueueCap]{};
         size_t pending_count = 0;
-        portENTER_CRITICAL(&_mux);
         while (pending_count < kCmdQueueCap && popRemoteCmd(pending_cmds[pending_count])) {
             ++pending_count;
         }
+        portENTER_CRITICAL(&_mux);
         _latest_tel = tel;
         portEXIT_CRITICAL(&_mux);
 
@@ -440,8 +588,10 @@ void Telemetria::tick(uint32_t now_ms, const ControlTelemetry& tel, SupervisorSt
                 state->track_id = _track_id;
                 ++state->command.remote_cmd_seq;
             } else if (mb.is_upload_memory || strcmp(mb.cmd, "upload_memory") == 0) {
+                portENTER_CRITICAL(&_mux);
                 _uploading_memory = true;
                 _upload_offset = 0;
+                portEXIT_CRITICAL(&_mux);
                 ++state->upload_memory_seq;
                 ++state->command.remote_cmd_seq;
             }

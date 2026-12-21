@@ -19,7 +19,13 @@ private:
 
     int _velM1; // -255..255 representation
     int _velM2; // -255..255 representation
+    int16_t _current_pwm_m1; // -kPwmMaxDuty..kPwmMaxDuty
+    int16_t _current_pwm_m2; // -kPwmMaxDuty..kPwmMaxDuty
 
+    // Limits single-step PWM jump (soft-start / brownout inrush mitigation at 1 kHz loop).
+    static constexpr int16_t kMaxPwmSlewPerStep = 40;
+
+    static int16_t applySlewLimit(int16_t current, int16_t target);
     void escribirHardware(int16_t pwm_m1, int16_t pwm_m2);
 
 public:

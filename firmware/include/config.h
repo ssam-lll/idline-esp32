@@ -4,6 +4,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "Missing firmware/include/secrets.h. Copy firmware/include/secrets.example.h to firmware/include/secrets.h and fill in your credentials."
+#endif
+
 namespace idline {
 namespace hw {
 
@@ -48,9 +54,12 @@ constexpr uint16_t kBattRecover_mV    = 6600; // 3.30V per cell
 constexpr uint16_t kBattFull_mV       = 8400; // 4.20V per cell
 constexpr uint16_t kBattUsbFloor_mV   = 6300; // Below this, powered via USB / 5V rail without 2S cutoff
 
-constexpr const char* kWifiSsid            = "Samuel";
-constexpr const char* kWifiPass            = "REDACTED_WIFI_PASS";
-constexpr const char* kApiUrl              = "https://ssamu.pythonanywhere.com/api/datos/";
+constexpr const char* kWifiSsid            = secrets::kWifiSsid;
+constexpr const char* kWifiPass            = secrets::kWifiPass;
+constexpr const char* kApiUrl              = secrets::kApiUrl;
+constexpr const char* kApiToken            = secrets::kApiToken;
+constexpr const char* kOtaPassword         = secrets::kOtaPassword;
+constexpr const char* kRootCaPem           = secrets::kRootCaPem;
 constexpr const char* kDeviceId            = "idline_esp32";
 constexpr uint32_t    kHttpIntervalMs      = 300;
 constexpr uint32_t    kHttpTimeoutMs       = 3500;
@@ -83,6 +92,9 @@ constexpr uint32_t kMuxClrMask[16] = {
     getMuxClrMask(8),  getMuxClrMask(9),  getMuxClrMask(10), getMuxClrMask(11),
     getMuxClrMask(12), getMuxClrMask(13), getMuxClrMask(14), getMuxClrMask(15)
 };
+
+// Physical left-to-right MUX channel order for the 8-sensor bar (bar mounted flipped)
+constexpr uint8_t kCenter8Channels[8] = {11, 10, 9, 8, 7, 6, 5, 4};
 
 } // namespace hw
 } // namespace idline

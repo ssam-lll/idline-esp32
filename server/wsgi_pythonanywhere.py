@@ -43,8 +43,9 @@ application = DispatcherMiddleware(
 
 if __name__ == '__main__':
     from werkzeug.serving import run_simple
+    debug_enabled = os.environ.get('DJANGO_DEBUG', '0').strip().lower() in ('1', 'true', 'yes', 'on')
     print("Iniciando servidor unificado Django + Dash en http://127.0.0.1:8000/ ...")
     print(" -> Dashboard: http://127.0.0.1:8000/dashboard/")
     print(" -> Django API: http://127.0.0.1:8000/api/datos/")
     print(" -> Django Admin: http://127.0.0.1:8000/admin/")
-    run_simple('127.0.0.1', 8000, application, use_reloader=True, use_debugger=True)
+    run_simple('127.0.0.1', 8000, application, use_reloader=debug_enabled, use_debugger=debug_enabled)
